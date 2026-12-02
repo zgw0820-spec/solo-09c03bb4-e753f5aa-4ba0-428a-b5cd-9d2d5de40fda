@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>灰度缺陷检测 · 共享内存两槽交接</title>
+<title>灰度缺陷检测 · 共享内存两槽交接 + 补拍复判</title>
 <style>
   :root { color-scheme: light dark; --line: #8884; }
   * { box-sizing: border-box; }
@@ -40,6 +40,13 @@
   .log { font-family: ui-monospace, monospace; font-size: 11.5px; max-height: 230px;
          overflow: auto; white-space: pre-wrap; line-height: 1.55; }
   .log .err { color: #dc2626; } .log .ok { color: #16a34a; }
+  .half { display: flex; gap: 12px; }
+  .half > div { flex: 1; min-width: 0; }
+  .cap { font-size: 12px; opacity: .6; margin: 0 0 6px; }
+  input[type=number] { font: inherit; width: 64px; padding: 4px 6px; border-radius: 6px;
+                       border: 1px solid var(--line); background: transparent; color: inherit; }
+  input[type=file] { font-size: 12px; max-width: 100%; }
+  #patchPreview { width: auto; max-width: 140px; max-height: 140px; aspect-ratio: auto; }
   .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
            padding: 10px 18px; border-radius: 9px; background: #111; color: #fff;
            font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; }
@@ -47,8 +54,8 @@
 </style>
 </head>
 <body>
-<h1>灰度缺陷检测 · 共享内存两槽交接</h1>
-<div class="sub">固定尺寸灰度图 → FastAPI → 定权重 NumPy 模型 → 两个共享内存槽 → 本地复核进程</div>
+<h1>灰度缺陷检测 · 共享内存两槽交接 + 补拍复判</h1>
+<div class="sub">固定尺寸灰度图 → FastAPI → 定权重 NumPy 模型 → 两个共享内存槽 → 本地复核进程；没拍清的区域可上传对齐裁图补拍，仅增量重算替换区外扩一像素的卷积响应</div>
 
 <div class="grid">
   <section>
@@ -84,13 +91,48 @@
   </section>
 
   <section>
-    <h2>3 · 槽位状态（服务端）</h2>
+    <h2>3 · 补拍复判（版本化文档 · 增量重算）</h2>
+    <div class="half">
+      <div>
+        <p class="cap">当前修正图</p>
+        <canvas id="docImage" width="64" height="64"></canvas>
+      </div>
+      <div>
+        <p class="cap">当前掩膜（最近一次成功版本）</p>
+        <canvas id="docMask" width="64" height="64"></canvas>
+      </div>
+    </div>
+    <div class="kv" id="docKv" style="margin-top:10px"></div>
+    <div class="row">
+      <input type="file" id="patchFile" accept="image/png" />
+    </div>
+    <div class="row">
+      <label>x <input type="number" id="px" value="24" min="0" max="63" /></label>
+      <label>y <input type="number" id="py" value="24" min="0" max="63" /></label>
+      <label>宽 <input type="number" id="pw" value="16" min="1" max="64" /></label>
+      <label>高 <input type="number" id="ph" value="16" min="1" max="64" /></label>
+      <button id="crop" class="secondary">从当前图裁剪</button>
+    </div>
+    <div class="row">
+      <label>基线版本 <input type="number" id="baseVersion" value="1" min="1" /></label>
+      <label><input type="checkbox" id="followVersion" checked> 跟随最新版本</label>
+      <button id="submitPatch" disabled>提交补拍</button>
+    </div>
+    <div class="row">
+      <canvas id="patchPreview" width="16" height="16"></canvas>
+      <span class="mono" id="patchState"></span>
+    </div>
+    <div class="log" id="patchLog"></div>
+  </section>
+
+  <section>
+    <h2>4 · 槽位状态（服务端）</h2>
     <div id="slots"></div>
     <div class="kv" id="poolKv"></div>
   </section>
 
   <section>
-    <h2>4 · 本地复核进程</h2>
+    <h2>5 · 本地复核进程</h2>
     <div class="kv" id="reviewKv">
       <div>状态</div><div>通过 <code>/api/state</code> 观察事件流</div>
     </div>
@@ -108,9 +150,11 @@
 <script>
 const W = 64, H = 64;
 const $ = (id) => document.getElementById(id);
-let current = null;       // {result_id, digest, ...}
+let current = null;       // {result_id, digest, document_id, ...}
 let activeClaim = null;   // {result_id, claim_token}
 let reading = false;
+let doc = null;           // {document_id, version, patches, ...}
+let patchBlob = null;     // crop produced by the "从当前图裁剪" helper
 
 function toast(msg) {
   const t = $('toast');
@@ -128,6 +172,25 @@ function log(msg, cls = '') {
   line.textContent = `[${stamp}] ${msg}`;
   el.prepend(line);
   while (el.childNodes.length > 120) el.lastChild.remove();
+}
+
+function patchLog(msg, cls = '') {
+  const el = $('patchLog');
+  const stamp = new Date().toLocaleTimeString();
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = `[${stamp}] ${msg}`;
+  el.prepend(line);
+  while (el.childNodes.length > 80) el.lastChild.remove();
+}
+
+async function drawPng(canvas, url) {
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0);
 }
 
 function generate() {
@@ -188,6 +251,11 @@ async function submit() {
     log(`结果已发布 ${body.result_id.slice(0, 8)} · slot ${body.slot} · ttl ${body.ttl_seconds}s`, 'ok');
     $('claim').disabled = false;
     $('freeRead').disabled = false;
+    doc = null;
+    patchBlob = null;
+    $('patchState').textContent = '';
+    $('submitPatch').disabled = !body.document_id;
+    await refreshDocument();
     refresh();
   } catch (err) {
     $('submitState').textContent = '';
@@ -328,11 +396,106 @@ async function freeRead() {
   }
 }
 
+async function refreshDocument() {
+  if (!current || !current.document_id) return;
+  try {
+    const res = await fetch(`/api/documents/${current.document_id}`);
+    if (!res.ok) return;
+    const d = await res.json();
+    const changed = !doc || d.version !== doc.version;
+    doc = d;
+    if ($('followVersion').checked) $('baseVersion').value = d.version;
+    renderDocKv(d);
+    if (changed) {
+      // The server swaps state atomically; these always show the most recent
+      // successfully committed version, even while a recompute is running.
+      drawPng($('docImage'), `/api/documents/${d.document_id}/image.png?v=${d.version}`);
+      drawPng($('docMask'), `/api/documents/${d.document_id}/mask.png?v=${d.version}`);
+    }
+  } catch (err) { /* transient */ }
+}
+
+function renderDocKv(d) {
+  const kv = $('docKv');
+  kv.innerHTML = '';
+  const rows = [
+    ['文档', d.document_id.slice(0, 12) + '…'],
+    ['版本', `v${d.version}（已补拍 ${d.patches.length} 块）`],
+    ['掩膜摘要', d.mask_digest.slice(0, 16) + '…'],
+    ['缺陷像素', `${d.stats.defect_pixels}（阈值 ${d.stats.threshold}）`],
+  ];
+  for (const [k, v] of rows) {
+    const a = document.createElement('div'); a.textContent = k;
+    const b = document.createElement('div'); b.className = 'mono'; b.textContent = v;
+    kv.append(a, b);
+  }
+}
+
+function cropFromImage() {
+  if (!doc) { toast('请先提交一次检测'); return; }
+  const x = Number($('px').value), y = Number($('py').value);
+  const w = Number($('pw').value), h = Number($('ph').value);
+  if (x < 0 || y < 0 || w < 1 || h < 1 || x + w > W || y + h > H) {
+    toast('裁剪区域超出图像范围');
+    return;
+  }
+  const src = $('docImage');
+  const c = $('patchPreview');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(src, x, y, w, h, 0, 0, w, h);
+  c.toBlob((blob) => {
+    patchBlob = blob;
+    $('patchFile').value = '';
+    $('patchState').textContent = `裁图 ${w}×${h} @(${x},${y}) 已就绪`;
+  }, 'image/png');
+}
+
+async function submitPatch() {
+  if (!doc) return;
+  const file = patchBlob || ($('patchFile').files[0] ?? null);
+  if (!file) { toast('请选择裁图 PNG 或用“从当前图裁剪”'); return; }
+  const baseVersion = Number($('baseVersion').value);
+  const fd = new FormData();
+  fd.append('file', file, 'patch.png');
+  fd.append('x', $('px').value);
+  fd.append('y', $('py').value);
+  fd.append('base_version', String(baseVersion));
+  $('submitPatch').disabled = true;
+  try {
+    const res = await fetch(`/api/documents/${doc.document_id}/patches`, { method: 'POST', body: fd });
+    const body = await res.json();
+    if (res.ok) {
+      const r = body.recomputed_region;
+      patchLog(
+        `补拍生效 v${body.version}：替换 ${body.patch.w}×${body.patch.h} @(${body.patch.x},${body.patch.y})，` +
+        `仅重算响应区 [${r.x0},${r.y0})–[${r.x1},${r.y1})，缺陷像素 ${body.stats.defect_pixels}`, 'ok');
+      patchBlob = null;
+      $('patchState').textContent = '';
+      await refreshDocument();
+    } else if (res.status === 409) {
+      const e = body.error || {};
+      const where = (e.conflicts || []).map(c => `${c.w}×${c.h}@(${c.x},${c.y})→v${c.version}`).join('，');
+      patchLog(`冲突：基线 v${baseVersion} 之后该区域已被补过（${where}），当前版本 v${e.current_version}`, 'err');
+      toast('区域冲突：该区域在此版本之后已被补拍');
+    } else {
+      patchLog(`补拍失败：${body.error?.code || res.status} ${body.error?.message || ''}`, 'err');
+      toast(`补拍失败：${body.error?.code || res.status}`);
+    }
+  } catch (err) {
+    patchLog(`网络错误：${err}`, 'err');
+  } finally {
+    $('submitPatch').disabled = false;
+    refresh();
+  }
+}
+
 async function refresh() {
   try {
     const res = await fetch('/api/state');
     const s = await res.json();
     updateEventLog(s.events || []);
+    updateEventLog(s.document_events || []);
     const holder = $('slots');
     holder.innerHTML = '';
     for (const slot of s.slots) {
@@ -349,6 +512,7 @@ async function refresh() {
       ['空闲槽', `${s.free} / ${s.capacity}`],
       ['模型运行', String(s.model_runs)],
       ['检测请求', String(s.inspect_requests)],
+      ['文档', s.documents ? `${s.documents.count} / ${s.documents.capacity}` : '—'],
       ['尺寸', `${s.width}×${s.height}`],
     ];
     for (const [k, v] of rows) {
@@ -369,12 +533,14 @@ let seenEvents = new Set();
 function updateEventLog(events) {
   // Append only events we have not shown yet, so client-side lines survive.
   for (const e of events) {
-    const key = `${e.kind}:${e.at}:${e.result_id || ''}:${e.slot ?? ''}`;
+    const key = `${e.kind}:${e.at}:${e.result_id || ''}:${e.document_id || ''}:${e.slot ?? ''}`;
     if (seenEvents.has(key)) continue;
     seenEvents.add(key);
     const who = e.result_id ? ` · ${e.result_id.slice(0, 8)}` : '';
+    const whichDoc = e.document_id ? ` · doc ${e.document_id.slice(0, 8)}` : '';
     const slot = e.slot !== undefined ? ` slot=${e.slot}` : '';
-    log(`${e.kind}${slot}${who}`);
+    const ver = e.version !== undefined ? ` v${e.version}` : '';
+    log(`${e.kind}${slot}${who}${whichDoc}${ver}`);
   }
 }
 
@@ -384,11 +550,15 @@ $('claim').onclick = slowRead;
 $('freeRead').onclick = freeRead;
 $('refresh').onclick = refresh;
 $('expire').onclick = expireNow;
+$('crop').onclick = cropFromImage;
+$('submitPatch').onclick = submitPatch;
+$('patchFile').onchange = () => { patchBlob = null; $('patchState').textContent = '已选择文件'; };
 $('chunk').oninput = (e) => { $('chunkVal').textContent = `${e.target.value} B`; };
 $('delay').oninput = (e) => { $('delayVal').textContent = `${e.target.value} ms`; };
 
 generate();
 setInterval(refresh, 1000);
+setInterval(refreshDocument, 1000);
 refresh();
 </script>
 </body>

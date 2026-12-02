@@ -16,13 +16,24 @@ import time
 from contextlib import asynccontextmanager
 from typing import Callable, Optional
 
-from fastapi import FastAPI, File, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import model as default_model
 from .config import Settings
-from .imaging import ImageRejected, load_grayscale_png
+from .documents import (
+    DocumentStore,
+    InvalidPatch,
+    PatchConflict,
+    UnknownDocument,
+)
+from .imaging import (
+    ImageRejected,
+    dump_grayscale_png,
+    load_grayscale_png,
+    load_patch_png,
+)
 from .slots import ClaimRejected, SlotManager, SlotsExhausted
 
 MAX_DELAY_MS = 5000
@@ -34,6 +45,7 @@ def create_app(
     settings: Optional[Settings] = None,
     model: Callable = default_model.infer,
     clock: Callable[[], float] = time.monotonic,
+    patch_engine=None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
 
@@ -47,7 +59,17 @@ def create_app(
             clock=clock,
             claim_idle_timeout=settings.claim_idle_timeout,
         )
+        documents = DocumentStore(
+            width=settings.width,
+            height=settings.height,
+            engine=patch_engine or default_model,
+            clock=clock,
+            ttl_seconds=settings.document_ttl_seconds,
+            capacity=settings.document_capacity,
+            compute_delay_seconds=settings.patch_compute_delay_seconds,
+        )
         app.state.slots = slots
+        app.state.documents = documents
         app.state.settings = settings
         app.state.model = model
         app.state.model_runs = 0
@@ -63,6 +85,7 @@ def create_app(
                 try:
                     await asyncio.sleep(settings.sweep_interval)
                     slots.sweep()
+                    documents.sweep()
                 except asyncio.CancelledError:
                     break
                 except Exception:  # pragma: no cover - sweeper must not die
@@ -96,6 +119,9 @@ def create_app(
     def slots() -> SlotManager:
         return app.state.slots
 
+    def documents() -> DocumentStore:
+        return app.state.documents
+
     def error(status: int, code: str, message: str, **extra) -> JSONResponse:
         return JSONResponse(
             status_code=status,
@@ -125,7 +151,9 @@ def create_app(
             "model_runs": app.state.model_runs,
             "inspect_requests": app.state.inspect_requests,
             "active_streams": app.state.active_streams,
+            "documents": documents().snapshot(),
             "events": slots().events()[-30:],
+            "document_events": documents().events()[-30:],
         }
 
     @app.get("/api/results")
@@ -180,6 +208,7 @@ def create_app(
             mask, stats = app.state.model(pixels)
             with app.state.stats_lock:
                 app.state.model_runs += 1
+            document_id, _ = documents().create(pixels)
             published = slots().commit(
                 reservation, mask, settings.ttl_seconds, stats
             )
@@ -196,8 +225,137 @@ def create_app(
             "ttl_seconds": published.ttl_seconds,
             "digest": published.digest,
             "stats": stats,
+            "document_id": document_id,
+            "document_version": 1,
+            "document_url": f"/api/documents/{document_id}",
+            "document_image_url": f"/api/documents/{document_id}/image.png",
+            "document_mask_url": f"/api/documents/{document_id}/mask.png",
             "claim_url": f"/api/results/{published.result_id}/claim",
             "read_url": f"/api/results/{published.result_id}/stream",
+        }
+
+    # -- documents / retake patches ------------------------------------
+    def document_payload(document_id: str, state) -> dict:
+        return {
+            "document_id": document_id,
+            "version": state.version,
+            "width": settings.width,
+            "height": settings.height,
+            "mask_digest": state.digest,
+            "stats": state.stats,
+            "patches": [p.as_dict() for p in state.patches],
+            "image_url": f"/api/documents/{document_id}/image.png",
+            "mask_url": f"/api/documents/{document_id}/mask.png",
+            "patch_url": f"/api/documents/{document_id}/patches",
+        }
+
+    @app.get("/api/documents")
+    def list_documents():
+        return {"documents": documents().list_documents()}
+
+    @app.get("/api/documents/{document_id}")
+    def get_document(document_id: str):
+        try:
+            state = documents().get(document_id)
+        except UnknownDocument:
+            return error(404, "unknown_document", "unknown document")
+        return document_payload(document_id, state)
+
+    @app.get("/api/documents/{document_id}/image.png")
+    def document_image(document_id: str):
+        """The current corrected grayscale image (last committed version)."""
+        try:
+            state = documents().get(document_id)
+        except UnknownDocument:
+            return error(404, "unknown_document", "unknown document")
+        return Response(
+            content=dump_grayscale_png(state.image),
+            media_type="image/png",
+            headers={
+                "X-Document-Version": str(state.version),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/documents/{document_id}/mask.png")
+    def document_mask(document_id: str):
+        """The most recent *successfully generated* full mask.
+
+        Reads never wait for an in-flight recompute: while a patch is being
+        computed this keeps returning the previously committed mask.
+        """
+        try:
+            state = documents().get(document_id)
+        except UnknownDocument:
+            return error(404, "unknown_document", "unknown document")
+        return Response(
+            content=dump_grayscale_png(state.mask),
+            media_type="image/png",
+            headers={
+                "X-Document-Version": str(state.version),
+                "X-Mask-Digest": state.digest,
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/api/documents/{document_id}/patches")
+    def patch_document(
+        document_id: str,
+        file: UploadFile = File(...),
+        x: int = Form(...),
+        y: int = Form(...),
+        base_version: int = Form(...),
+    ):
+        """Apply a retake crop at (x, y) and recompute the mask incrementally.
+
+        Only the replaced region dilated by one pixel has its convolution
+        response recomputed; the resulting full mask is pixel-identical to
+        re-running the model on the merged image.  If the region was already
+        patched after ``base_version`` the request is rejected as a conflict.
+        """
+        payload = file.file.read(settings.max_upload_bytes + 1)
+        if len(payload) > settings.max_upload_bytes:
+            return error(
+                413,
+                "payload_too_large",
+                f"upload exceeds {settings.max_upload_bytes} bytes",
+            )
+        try:
+            patch = load_patch_png(payload, settings.width, settings.height)
+        except ImageRejected as exc:
+            return error(400, "invalid_image", str(exc))
+
+        try:
+            outcome = documents().apply_patch(
+                document_id, patch, x, y, base_version
+            )
+        except UnknownDocument:
+            return error(404, "unknown_document", "unknown document")
+        except InvalidPatch as exc:
+            return error(400, "invalid_patch", str(exc))
+        except PatchConflict as exc:
+            return error(
+                409,
+                "region_conflict",
+                str(exc),
+                conflicts=exc.conflicts,
+                current_version=exc.current_version,
+            )
+        except Exception as exc:
+            # The previously committed image/mask remain fully effective.
+            return error(500, "patch_failed", f"recompute failed: {exc}")
+
+        state = outcome.state
+        rx0, ry0, rx1, ry1 = outcome.recomputed_region
+        return {
+            "document_id": document_id,
+            "version": state.version,
+            "patch": outcome.record.as_dict(),
+            "recomputed_region": {"x0": rx0, "y0": ry0, "x1": rx1, "y1": ry1},
+            "mask_digest": state.digest,
+            "stats": state.stats,
+            "image_url": f"/api/documents/{document_id}/image.png",
+            "mask_url": f"/api/documents/{document_id}/mask.png",
         }
 
     # -- consume -------------------------------------------------------

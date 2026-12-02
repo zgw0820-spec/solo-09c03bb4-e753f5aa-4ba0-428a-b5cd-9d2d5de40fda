@@ -18,6 +18,9 @@ services:
       MASK_SHM_PREFIX: "gsbmask"
       SLOT_SWEEP_INTERVAL: "0.25"
       CLAIM_IDLE_TIMEOUT_SECONDS: "300"
+      DOCUMENT_TTL_SECONDS: "900"
+      DOCUMENT_CAPACITY: "32"
+      PATCH_COMPUTE_DELAY_MS: "0"
     ipc: shareable
     shm_size: "16m"
     healthcheck:

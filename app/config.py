@@ -26,6 +26,9 @@ class Settings:
     sweep_interval: float = 0.25
     claim_idle_timeout: float | None = 120.0
     shm_prefix: str | None = None
+    document_ttl_seconds: float = 900.0
+    document_capacity: int = 32
+    patch_compute_delay_seconds: float = 0.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -40,4 +43,7 @@ class Settings:
             sweep_interval=_env_float("SLOT_SWEEP_INTERVAL", 0.25),
             claim_idle_timeout=idle,
             shm_prefix=os.environ.get("MASK_SHM_PREFIX") or None,
+            document_ttl_seconds=_env_float("DOCUMENT_TTL_SECONDS", 900.0),
+            document_capacity=_env_int("DOCUMENT_CAPACITY", 32),
+            patch_compute_delay_seconds=_env_int("PATCH_COMPUTE_DELAY_MS", 0) / 1000.0,
         )
